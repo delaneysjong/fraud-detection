@@ -27,29 +27,39 @@ def score_transactions(transactions: pd.DataFrame, accounts: pd.DataFrame) -> pd
     return model_frame
 
 
+RISK_ORDER = ["high", "medium", "low"]
+
+
 def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
+    # One row per chargeback transaction, so a repeated record cannot double count.
+    losses = chargebacks.drop_duplicates("transaction_id")[["transaction_id", "loss_amount_usd"]]
+    df = scored.merge(losses, on="transaction_id", how="left")
+
+    df["is_chargeback"] = df["loss_amount_usd"].notna().astype(int)
+    df["fraud_loss_usd"] = df["loss_amount_usd"].fillna(0)
+    # A false positive is a transaction we flagged (medium or high) that was not fraud.
+    df["is_false_positive"] = ((df["risk_label"] != "low") & (df["is_chargeback"] == 0)).astype(int)
+
     summary = (
-        scored.groupby("risk_label", as_index=False)
+        df.groupby("risk_label")
         .agg(
             transactions=("transaction_id", "count"),
             total_amount_usd=("amount_usd", "sum"),
             avg_amount_usd=("amount_usd", "mean"),
+            chargebacks=("is_chargeback", "sum"),
+            fraud_loss_usd=("fraud_loss_usd", "sum"),
+            false_positives=("is_false_positive", "sum"),
         )
-        .sort_values("risk_label")
+        .reindex(RISK_ORDER)  # always show high, medium, low, even if a band is empty
+        .fillna(0)
+        .reset_index()
     )
+    for col in ["transactions", "chargebacks", "false_positives"]:
+        summary[col] = summary[col].astype(int)
 
-    known_fraud = scored.merge(chargebacks[["transaction_id"]], on="transaction_id", how="left", indicator=True)
-    known_fraud["is_chargeback"] = (known_fraud["_merge"] == "both").astype(int)
-
-    fraud_by_label = (
-        known_fraud.groupby("risk_label", as_index=False)
-        .agg(
-            chargebacks=("is_chargeback", "sum")
-        )
-    )
-
-    summary = summary.merge(fraud_by_label, on="risk_label", how="left")
-    summary["chargeback_rate"] = summary["chargebacks"] / summary["transactions"]
+    summary["chargeback_rate"] = (
+        summary["chargebacks"] / summary["transactions"].where(summary["transactions"] > 0)
+    ).fillna(0)
     return summary
 
 
